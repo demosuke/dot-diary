@@ -1,0 +1,6 @@
+{
+  "appId": "com.dot.diary",
+  "appName": "Dot Diary",
+  "webDir": "www",
+  "plugins": { "CapacitorHttp": { "enabled": true } }
+}
