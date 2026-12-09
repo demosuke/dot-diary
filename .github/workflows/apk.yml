@@ -52,69 +52,82 @@ jobs:
           import java.io.ByteArrayOutputStream;
           import java.io.InputStream;
           import java.io.OutputStream;
-          import java.net.CookieManager;
-          import java.net.CookiePolicy;
           import java.net.HttpURLConnection;
           import java.net.URL;
           import java.nio.charset.StandardCharsets;
+          import java.text.SimpleDateFormat;
           import java.util.ArrayList;
+          import java.util.Date;
           import java.util.HashMap;
           import java.util.Iterator;
           import java.util.List;
+          import java.util.Locale;
           import java.util.Map;
 
           // Native HTTP for Librus: own cookie jar, manual redirects (cookies from every hop are kept), no CORS.
           @CapacitorPlugin(name = "Librus")
           public class LibrusPlugin extends Plugin {
             private static final String UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0";
-            // Own cookie jar: plain "name=value; name2=value2" (java.net.CookieManager may send $Version="1" quoted cookies)
-            private final List<String[]> jar = new ArrayList<>(); // {name, value, domain, path, hostOnly}
+            private static class Ck { String name, value, domain; boolean hostOnly; }
+            private final List<Ck> jar = new ArrayList<>();
 
-            private synchronized List<String[]> match(URL u) {
-              String host = u.getHost().toLowerCase();
-              String path = u.getPath().isEmpty() ? "/" : u.getPath();
-              List<String[]> out = new ArrayList<>();
-              for (String[] e : jar) {
-                boolean dm = e[4].equals("1") ? host.equals(e[2]) : (host.equals(e[2]) || host.endsWith("." + e[2]));
-                if (dm && path.startsWith(e[3])) out.add(e);
-              }
-              return out;
-            }
-
-            private synchronized void store(URL u, Map<String, List<String>> hf) {
-              for (Map.Entry<String, List<String>> en : hf.entrySet()) {
-                if (en.getKey() == null || !en.getKey().equalsIgnoreCase("Set-Cookie")) continue;
-                for (String line : en.getValue()) {
+            private synchronized void store(String host, Map<String, List<String>> h) {
+              for (Map.Entry<String, List<String>> e : h.entrySet()) {
+                String k = e.getKey();
+                if (k == null || !k.equalsIgnoreCase("Set-Cookie") || e.getValue() == null) continue;
+                for (String line : e.getValue()) {
                   String[] parts = line.split(";");
                   int eq = parts[0].indexOf('=');
                   if (eq <= 0) continue;
                   String name = parts[0].substring(0, eq).trim();
-                  String val = parts[0].substring(eq + 1).trim();
-                  String domain = u.getHost().toLowerCase(), path = "/", hostOnly = "1";
-                  boolean del = false;
+                  String value = parts[0].substring(eq + 1).trim();
+                  String domain = host.toLowerCase();
+                  boolean hostOnly = true, dead = false;
                   for (int i = 1; i < parts.length; i++) {
-                    String a = parts[i].trim(), al = a.toLowerCase();
-                    if (al.startsWith("domain=")) {
-                      domain = al.substring(7).trim();
-                      if (domain.startsWith(".")) domain = domain.substring(1);
-                      hostOnly = "0";
-                    } else if (al.startsWith("path=")) {
-                      path = a.substring(5).trim();
-                      if (!path.startsWith("/")) path = "/";
-                    } else if (al.startsWith("max-age=")) {
-                      try { if (Long.parseLong(al.substring(8).trim()) <= 0) del = true; } catch (Exception x) { }
-                    } else if (al.startsWith("expires=") && (al.contains("1970") || al.contains("1969"))) {
-                      del = true;
+                    String a = parts[i].trim();
+                    int q = a.indexOf('=');
+                    String an = (q < 0 ? a : a.substring(0, q)).trim().toLowerCase();
+                    String av = q < 0 ? "" : a.substring(q + 1).trim();
+                    if (an.equals("domain") && !av.isEmpty()) {
+                      domain = (av.startsWith(".") ? av.substring(1) : av).toLowerCase();
+                      hostOnly = false;
+                    } else if (an.equals("max-age")) {
+                      try { if (Long.parseLong(av) <= 0) dead = true; } catch (Exception x) { }
+                    } else if (an.equals("expires")) {
+                      try {
+                        Date d = new SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US).parse(av);
+                        if (d != null && d.getTime() < System.currentTimeMillis()) dead = true;
+                      } catch (Exception x) { }
                     }
                   }
-                  for (int i = jar.size() - 1; i >= 0; i--) {
-                    String[] e = jar.get(i);
-                    if (e[0].equals(name) && e[2].equals(domain) && e[3].equals(path)) jar.remove(i);
+                  Iterator<Ck> it = jar.iterator();
+                  while (it.hasNext()) { Ck c = it.next(); if (c.name.equals(name) && c.domain.equals(domain)) it.remove(); }
+                  if (!dead) {
+                    Ck c = new Ck(); c.name = name; c.value = value; c.domain = domain; c.hostOnly = hostOnly;
+                    jar.add(c);
                   }
-                  if (!del) jar.add(new String[] { name, val, domain, path, hostOnly });
                 }
               }
             }
+
+            private synchronized String cookieFor(String host) {
+              host = host.toLowerCase();
+              StringBuilder sb = new StringBuilder();
+              for (Ck c : jar) {
+                boolean ok = c.hostOnly ? host.equals(c.domain) : (host.equals(c.domain) || host.endsWith("." + c.domain));
+                if (ok) { if (sb.length() > 0) sb.append("; "); sb.append(c.name).append("=").append(c.value); }
+              }
+              return sb.toString();
+            }
+
+            private synchronized String names(String host) {
+              String s = cookieFor(host);
+              if (s.isEmpty()) return "";
+              StringBuilder sb = new StringBuilder();
+              for (String p : s.split("; ")) { if (sb.length() > 0) sb.append(","); int i = p.indexOf('='); sb.append(i > 0 ? p.substring(0, i) : p); }
+              return sb.toString();
+            }
+
 
             @PluginMethod
             public void req(final PluginCall call) {
@@ -126,7 +139,7 @@ jobs:
                 try {
                   String url = url0, method = method0, body = body0;
                   StringBuilder chain = new StringBuilder();
-                  for (int hop = 0; hop < 12; hop++) {
+                  for (int hop = 0; hop < 20; hop++) {
                     URL u = new URL(url);
                     HttpURLConnection c = (HttpURLConnection) u.openConnection();
                     c.setInstanceFollowRedirects(false);
@@ -135,14 +148,9 @@ jobs:
                     c.setRequestMethod(method);
                     c.setRequestProperty("User-Agent", UA);
                     c.setRequestProperty("Accept-Language", "pl-PL,pl;q=0.9,en;q=0.5");
-                    c.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-                    StringBuilder cs = new StringBuilder(), cn = new StringBuilder();
-                    for (String[] e : match(u)) {
-                      if (cs.length() > 0) { cs.append("; "); cn.append(','); }
-                      cs.append(e[0]).append('=').append(e[1]);
-                      cn.append(e[0]);
-                    }
-                    if (cs.length() > 0) c.setRequestProperty("Cookie", cs.toString());
+                    c.setRequestProperty("Accept", "*/*");
+                              String cs = cookieFor(u.getHost());
+                              if (!cs.isEmpty()) c.setRequestProperty("Cookie", cs);
                     if (hd != null) {
                       Iterator<String> it = hd.keys();
                       while (it.hasNext()) {
@@ -160,17 +168,17 @@ jobs:
                       os.close();
                     }
                     int code = c.getResponseCode();
-                    store(u, c.getHeaderFields());
+                    store(u.getHost(), c.getHeaderFields());
+                              chain.append(method).append(' ').append(code).append(" ck=").append(names(u.getHost())).append(' ').append(u.getHost()).append(u.getPath()).append(u.getQuery() == null ? "" : "?" + u.getQuery());
                     String loc = c.getHeaderField("Location");
-                    chain.append(method).append(' ').append(code).append(" ck=").append(cn).append(' ').append(url.replace("https://", ""));
-                    if (loc != null) chain.append(" => ").append(loc.replace("https://", ""));
-                    chain.append('\n');
                     if (code >= 300 && code < 400 && loc != null) {
+                      chain.append(" => ").append(loc).append('\n');
                       url = new URL(u, loc).toString();
                       if (code != 307 && code != 308) { method = "GET"; body = null; }
                       c.disconnect();
                       continue;
                     }
+                    chain.append('\n');
                     InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
                     String text = "";
                     if (is != null) {
@@ -186,8 +194,8 @@ jobs:
                     String ct = c.getContentType();
                     r.put("type", ct == null ? "" : ct);
                     r.put("url", url);
-                    r.put("chain", chain.toString());
                     r.put("body", text);
+                    r.put("chain", chain.toString());
                     call.resolve(r);
                     return;
                   }
