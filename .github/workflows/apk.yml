@@ -97,3 +97,145 @@ jobs:
                     if (al.startsWith("domain=")) {
                       domain = al.substring(7).trim();
                       if (domain.startsWith(".")) domain = domain.substring(1);
+                      hostOnly = "0";
+                    } else if (al.startsWith("path=")) {
+                      path = a.substring(5).trim();
+                      if (!path.startsWith("/")) path = "/";
+                    } else if (al.startsWith("max-age=")) {
+                      try { if (Long.parseLong(al.substring(8).trim()) <= 0) del = true; } catch (Exception x) { }
+                    } else if (al.startsWith("expires=") && (al.contains("1970") || al.contains("1969"))) {
+                      del = true;
+                    }
+                  }
+                  for (int i = jar.size() - 1; i >= 0; i--) {
+                    String[] e = jar.get(i);
+                    if (e[0].equals(name) && e[2].equals(domain) && e[3].equals(path)) jar.remove(i);
+                  }
+                  if (!del) jar.add(new String[] { name, val, domain, path, hostOnly });
+                }
+              }
+            }
+
+            @PluginMethod
+            public void req(final PluginCall call) {
+              final String url0 = call.getString("url");
+              final String method0 = call.getString("method", "GET");
+              final String body0 = call.getString("body");
+              final JSObject hd = call.getObject("headers");
+              new Thread(() -> {
+                try {
+                  String url = url0, method = method0, body = body0;
+                  StringBuilder chain = new StringBuilder();
+                  for (int hop = 0; hop < 12; hop++) {
+                    URL u = new URL(url);
+                    HttpURLConnection c = (HttpURLConnection) u.openConnection();
+                    c.setInstanceFollowRedirects(false);
+                    c.setConnectTimeout(15000);
+                    c.setReadTimeout(20000);
+                    c.setRequestMethod(method);
+                    c.setRequestProperty("User-Agent", UA);
+                    c.setRequestProperty("Accept-Language", "pl-PL,pl;q=0.9,en;q=0.5");
+                    c.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+                    StringBuilder cs = new StringBuilder(), cn = new StringBuilder();
+                    for (String[] e : match(u)) {
+                      if (cs.length() > 0) { cs.append("; "); cn.append(','); }
+                      cs.append(e[0]).append('=').append(e[1]);
+                      cn.append(e[0]);
+                    }
+                    if (cs.length() > 0) c.setRequestProperty("Cookie", cs.toString());
+                    if (hd != null) {
+                      Iterator<String> it = hd.keys();
+                      while (it.hasNext()) {
+                        String k = it.next();
+                        c.setRequestProperty(k, hd.getString(k));
+                      }
+                    }
+                    if (body != null && method.equals("POST")) {
+                      byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                      c.setDoOutput(true);
+                      c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+                      c.setFixedLengthStreamingMode(bytes.length);
+                      OutputStream os = c.getOutputStream();
+                      os.write(bytes);
+                      os.close();
+                    }
+                    int code = c.getResponseCode();
+                    store(u, c.getHeaderFields());
+                    String loc = c.getHeaderField("Location");
+                    chain.append(method).append(' ').append(code).append(" ck=").append(cn).append(' ').append(url.replace("https://", ""));
+                    if (loc != null) chain.append(" => ").append(loc.replace("https://", ""));
+                    chain.append('\n');
+                    if (code >= 300 && code < 400 && loc != null) {
+                      url = new URL(u, loc).toString();
+                      if (code != 307 && code != 308) { method = "GET"; body = null; }
+                      c.disconnect();
+                      continue;
+                    }
+                    InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
+                    String text = "";
+                    if (is != null) {
+                      ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                      byte[] buf = new byte[8192];
+                      int n;
+                      while ((n = is.read(buf)) != -1) bo.write(buf, 0, n);
+                      is.close();
+                      text = bo.toString("UTF-8");
+                    }
+                    JSObject r = new JSObject();
+                    r.put("status", code);
+                    String ct = c.getContentType();
+                    r.put("type", ct == null ? "" : ct);
+                    r.put("url", url);
+                    r.put("chain", chain.toString());
+                    r.put("body", text);
+                    call.resolve(r);
+                    return;
+                  }
+                  call.reject("too many redirects");
+                } catch (Exception e) {
+                  call.reject(String.valueOf(e));
+                }
+              }).start();
+            }
+
+            private SharedPreferences prefs() throws Exception {
+              MasterKey k = new MasterKey.Builder(getContext()).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build();
+              return EncryptedSharedPreferences.create(getContext(), "librus_creds", k,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM);
+            }
+
+            @PluginMethod
+            public void saveCreds(PluginCall call) {
+              try {
+                prefs().edit().putString("login", call.getString("login", "")).putString("pass", call.getString("pass", "")).apply();
+                call.resolve();
+              } catch (Exception e) { call.reject(String.valueOf(e)); }
+            }
+
+            @PluginMethod
+            public void loadCreds(PluginCall call) {
+              try {
+                SharedPreferences p = prefs();
+                JSObject r = new JSObject();
+                r.put("login", p.getString("login", ""));
+                r.put("pass", p.getString("pass", ""));
+                call.resolve(r);
+              } catch (Exception e) { call.reject(String.valueOf(e)); }
+            }
+
+            @PluginMethod
+            public void clearCreds(PluginCall call) {
+              try { prefs().edit().clear().apply(); } catch (Exception e) { }
+              synchronized (this) { jar.clear(); }
+              call.resolve();
+            }
+          }
+          EOF
+          sed -i '/^dependencies {/a implementation "androidx.security:security-crypto:1.1.0-alpha06"' android/app/build.gradle
+          grep -q security-crypto android/app/build.gradle
+          cd android && ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
