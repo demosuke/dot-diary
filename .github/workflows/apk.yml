@@ -14,6 +14,8 @@ jobs:
           npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/local-notifications@6
           mkdir www && cp index.html www/
           npx cap add android
+          sed -i 's#<application#<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <application#' android/app/src/main/AndroidManifest.xml
+          sed -i 's#</application>#<service android:name="com.dot.diary.LibrusService" android:exported="false" android:foregroundServiceType="specialUse"><property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="school diary sync"/></service></application>#' android/app/src/main/AndroidManifest.xml
           npx cap sync android
           cat > android/app/src/main/java/com/dot/diary/MainActivity.java <<'EOF'
           package com.dot.diary;
@@ -87,6 +89,10 @@ jobs:
                     c.setRequestProperty("User-Agent", UA);
                     c.setRequestProperty("Accept-Language", "pl-PL,pl;q=0.9,en;q=0.5");
                     c.setRequestProperty("Accept", "*/*");
+                    if (u.getHost().equals("synergia.librus.pl")) {
+                      List<String> have = jar.get(u.toURI(), new HashMap<String, List<String>>()).get("Cookie");
+                      if (have == null || have.isEmpty()) importCookies(LibrusWorker.loadCookie(getContext()));
+                    }
                     Map<String, List<String>> ck = jar.get(u.toURI(), new HashMap<String, List<String>>());
                     List<String> cl = ck.get("Cookie");
                     if (cl != null && !cl.isEmpty()) c.setRequestProperty("Cookie", TextUtils.join("; ", cl));
@@ -108,6 +114,7 @@ jobs:
                     }
                     int code = c.getResponseCode();
                     jar.put(u.toURI(), c.getHeaderFields());
+                    if (u.getHost().equals("synergia.librus.pl")) LibrusWorker.saveJar(getContext(), jar);
                     String loc = c.getHeaderField("Location");
                     if (code >= 300 && code < 400 && loc != null) {
                       url = new URL(u, loc).toString();
@@ -165,6 +172,7 @@ jobs:
                     if (url.startsWith("https://synergia.librus.pl/") && !url.contains("/loguj") && !url.contains("error=")) {
                       done[0] = true;
                       importCookies(cm.getCookie("https://synergia.librus.pl"));
+                      LibrusWorker.saveCookie(getContext(), cm.getCookie("https://synergia.librus.pl"));
                       d.dismiss();
                       call.resolve();
                     }
@@ -190,6 +198,33 @@ jobs:
                   jar.getCookieStore().add(uri, c);
                 }
               } catch (Exception e) { }
+            }
+
+            @PluginMethod
+            public void bgStart(PluginCall call) {
+              try {
+                int sec = call.getInt("sec", 15);
+                LibrusWorker.sp(getContext()).edit().putString("lang", call.getString("lang", "ru")).putInt("sec", sec).apply();
+                androidx.work.PeriodicWorkRequest r = new androidx.work.PeriodicWorkRequest.Builder(LibrusWorker.class, 15, java.util.concurrent.TimeUnit.MINUTES)
+                  .setConstraints(new androidx.work.Constraints.Builder().setRequiredNetworkType(androidx.work.NetworkType.CONNECTED).build())
+                  .build();
+                androidx.work.WorkManager.getInstance(getContext()).enqueueUniquePeriodicWork("librus", androidx.work.ExistingPeriodicWorkPolicy.KEEP, r);
+                android.content.Intent it = new android.content.Intent(getContext(), LibrusService.class);
+                if (sec <= 0) getContext().stopService(it);
+                else if (android.os.Build.VERSION.SDK_INT >= 26) getContext().startForegroundService(it);
+                else getContext().startService(it);
+                call.resolve();
+              } catch (Exception e) { call.reject(String.valueOf(e)); }
+            }
+
+            @PluginMethod
+            public void batteryOpt(PluginCall call) {
+              try {
+                android.content.Intent i = new android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(i);
+                call.resolve();
+              } catch (Exception e) { call.reject(String.valueOf(e)); }
             }
 
             @PluginMethod
@@ -219,10 +254,139 @@ jobs:
             }
           }
           EOF
-          sed -i '/^dependencies {/a implementation "androidx.security:security-crypto:1.1.0-alpha06"' android/app/build.gradle
-          grep -q security-crypto android/app/build.gradle
-          cd android && ./gradlew assembleDebug
-      - uses: actions/upload-artifact@v4
-        with:
-          name: apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          cat > android/app/src/main/java/com/dot/diary/LibrusWorker.java <<'EOF'
+          package com.dot.diary;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.text.TextUtils;
+          import androidx.annotation.NonNull;
+          import androidx.security.crypto.EncryptedSharedPreferences;
+          import androidx.security.crypto.MasterKey;
+          import androidx.work.Worker;
+          import androidx.work.WorkerParameters;
+          import java.net.URI;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Map;
+
+          // 15-min safety net (skipped while LibrusService is running) + shared encrypted storage helpers.
+          public class LibrusWorker extends Worker {
+            private static SharedPreferences sp;
+            static synchronized SharedPreferences sp(Context c) throws Exception {
+              if (sp == null) {
+                Context a = c.getApplicationContext();
+                MasterKey k = new MasterKey.Builder(a).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build();
+                sp = EncryptedSharedPreferences.create(a, "librus_state", k,
+                  EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                  EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM);
+              }
+              return sp;
+            }
+            static void saveCookie(Context c, String ck) {
+              try { if (ck != null && !ck.isEmpty()) sp(c).edit().putString("cookie", ck).apply(); } catch (Exception e) { }
+            }
+            static String loadCookie(Context c) {
+              try { return sp(c).getString("cookie", ""); } catch (Exception e) { return ""; }
+            }
+            static void saveJar(Context c, java.net.CookieManager jar) {
+              try {
+                Map<String, List<String>> m = jar.get(new URI("https://synergia.librus.pl/"), new HashMap<String, List<String>>());
+                List<String> l = m.get("Cookie");
+                if (l != null && !l.isEmpty()) saveCookie(c, TextUtils.join("; ", l));
+              } catch (Exception e) { }
+            }
+
+            public LibrusWorker(@NonNull Context c, @NonNull WorkerParameters p) { super(c, p); }
+
+            @NonNull
+            @Override
+            public Result doWork() {
+              try {
+                if (LibrusService.running) return Result.success();
+                new LibrusCheck().run(getApplicationContext());
+                return Result.success();
+              } catch (Exception e) {
+                return Result.retry();
+              }
+            }
+          }
+          EOF
+          cat > android/app/src/main/java/com/dot/diary/LibrusCheck.java <<'EOF'
+          package com.dot.diary;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.os.Build;
+          import androidx.core.app.NotificationCompat;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.HashMap;
+          import java.util.HashSet;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Set;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          // One check: grades, attendance, homework. Notifies about new items. Few requests per run.
+          public class LibrusCheck {
+            private static final String API = "https://synergia.librus.pl/gateway/api/2.0/";
+            private static final String REF = "https://synergia.librus.pl/refreshToken";
+            private static long lastRef = 0;
+            private final Map<String, String> ck = new LinkedHashMap<String, String>();
+            private Map<String, String> sub, types, les;
+            private int lastCode;
+            private int nid = 0;
+
+            private String cookieString() {
+              StringBuilder sb = new StringBuilder();
+              for (Map.Entry<String, String> e : ck.entrySet()) {
+                if (sb.length() > 0) sb.append("; ");
+                sb.append(e.getKey()).append("=").append(e.getValue());
+              }
+              return sb.toString();
+            }
+
+            private String get(String url) throws Exception {
+              HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+              c.setInstanceFollowRedirects(false);
+              c.setConnectTimeout(15000);
+              c.setReadTimeout(20000);
+              c.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0");
+              c.setRequestProperty("Accept", "application/json");
+              c.setRequestProperty("Cookie", cookieString());
+              lastCode = c.getResponseCode();
+              List<String> sc = c.getHeaderFields().get("Set-Cookie");
+              if (sc != null) {
+                for (String s : sc) {
+                  int i = s.indexOf('='), j = s.indexOf(';');
+                  if (i > 0) ck.put(s.substring(0, i).trim(), s.substring(i + 1, j > i ? j : s.length()).trim());
+                }
+              }
+              InputStream is = lastCode >= 400 ? c.getErrorStream() : c.getInputStream();
+              String t = "";
+              if (is != null) {
+                ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                byte[] b = new byte[8192];
+                int n;
+                while ((n = is.read(b)) != -1) bo.write(b, 0, n);
+                is.close();
+                t = bo.toString("UTF-8");
+              }
+              c.disconnect();
+              return t;
+            }
+
+            private JSONArray arr(String body, String key) {
+              try { JSONArray a = new JSONObject(body).optJSONArray(key); return a == null ? new JSONArray() : a; }
+              catch (Exception e) { return new JSONArray(); }
+            }
+
+            private String tr(String lang, String k) {
+              String[] ru = {"Новая оценка", "Посещаемость", "Новое ДЗ", "Нужно войти в Librus заново"};
+              String[] pl = {"Nowa ocena", "Frekwencja", "Nowe zadanie", "Zaloguj się
