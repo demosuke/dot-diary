@@ -80,7 +80,8 @@ jobs:
               final JSObject hd = call.getObject("headers");
               new Thread(() -> {
                 try {
-                  String url = url0, method = method0, body = body0;
+                  String url = url0, method = method0, body = body0, finalUrl = null, finalText = "";
+                  int finalLen = 0;
                   for (int hop = 0; hop < 12; hop++) {
                     URL u = new URL(url);
                     HttpURLConnection c = (HttpURLConnection) u.openConnection();
@@ -140,6 +141,12 @@ jobs:
                     r.put("type", ct == null ? "" : ct);
                     r.put("url", url);
                     r.put("body", text);
+                    // A browser shows the last real page, not the last response: Librus answers a redirect hop with
+                    // 200 and a 6-byte "errors" stub before it hands over the login page, so the caller must be told
+                    // which page it actually landed on (that page is the Referer the login POST has to carry).
+                    if (finalUrl == null || text.length() > finalLen) { finalUrl = url; finalLen = text.length(); finalText = text; }
+                    boolean html = finalText.length() > 400 && finalText.toLowerCase().contains("<html");
+                    if (html && !finalUrl.equals(url)) { r.put("url", finalUrl); r.put("body", finalText); }
                     call.resolve(r);
                     return;
                   }
