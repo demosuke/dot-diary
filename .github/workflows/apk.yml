@@ -19,6 +19,7 @@ jobs:
           sed -i 's#<application#<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <application#' android/app/src/main/AndroidManifest.xml
           sed -i 's#</application>#<service android:name="com.dot.diary.LibrusService" android:exported="false" android:foregroundServiceType="specialUse"><property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="school diary sync"/></service></application>#' android/app/src/main/AndroidManifest.xml
           npx cap sync android
+          EOF
           cat > android/app/src/main/java/com/dot/diary/MainActivity.java <<'EOF'
           package com.dot.diary;
           import android.os.Build;
@@ -182,8 +183,9 @@ jobs:
                     }
                     if (url.startsWith("https://synergia.librus.pl/") && !url.contains("/loguj") && !url.contains("error=")) {
                       done[0] = true;
-                      importCookies(cm.getCookie("https://synergia.librus.pl"));
-                      LibrusWorker.saveCookie(getContext(), cm.getCookie("https://synergia.librus.pl"));
+                      String ck = cm.getCookie("https://synergia.librus.pl");
+                      importCookies(ck);
+                      LibrusWorker.saveCookie(getContext(), ck);
                       try {
                         if (!capL[0].isEmpty() && !capP[0].isEmpty()) {
                           prefs().edit().putString("login", capL[0]).putString("pass", capP[0]).apply();
@@ -199,11 +201,8 @@ jobs:
                 d.setOnCancelListener(x -> { if (!done[0]) { done[0] = true; call.reject("cancelled"); } });
                 d.setContentView(w);
                 d.show();
-                // fresh start: drop any old Librus session so the login form always appears (otherwise the password can't be captured)
-                cm.removeAllCookies(v -> {
-                  cm.flush();
-                  w.loadUrl("https://synergia.librus.pl/loguj/portalRodzina?v=" + (System.currentTimeMillis() / 1000));
-                });
+                // the cookie store is NOT wiped: that would also drop the long-lived portal session the silent renew relies on
+                w.loadUrl("https://synergia.librus.pl/loguj/portalRodzina?v=" + (System.currentTimeMillis() / 1000));
               });
             }
 
@@ -241,7 +240,13 @@ jobs:
             @PluginMethod
             public void silent(final PluginCall call) {
               new Thread(() -> {
-                boolean ok = LibrusLogin.relogin(getContext(), true);
+                boolean ok = false;
+                try {
+                  ok = LibrusLogin.renewNative(getContext());
+                  if (!ok) ok = LibrusLogin.renew(getContext(), true);
+                } catch (Throwable t) {
+                  LibrusLogin.log(getContext(), "silent err " + t);
+                }
                 if (ok) {
                   jar.getCookieStore().removeAll();
                   importCookies(LibrusWorker.loadCookie(getContext()));
@@ -279,6 +284,59 @@ jobs:
               } catch (Exception e) { call.reject(String.valueOf(e)); }
             }
 
+            // Is there a usable session right now? Renews it if needed and gives the web layer the current cookies + credentials state.
+            @PluginMethod
+            public void session(final PluginCall call) {
+              new Thread(() -> {
+                JSObject r = new JSObject();
+                boolean renewed = false;
+                try {
+                  String saved = LibrusWorker.loadCookie(getContext());
+                  if (saved != null && !saved.isEmpty()) importCookies(saved);
+                  LibrusLogin.log(getContext(), "session() check");
+                  renewed = LibrusLogin.renewNative(getContext());
+                  if (!renewed) renewed = LibrusLogin.renew(getContext(), false);
+                } catch (Throwable t) {
+                  LibrusLogin.log(getContext(), "session err " + t);
+                }
+                boolean hasCreds = false;
+                try {
+                  SharedPreferences p = prefs();
+                  hasCreds = !p.getString("login", "").isEmpty() && !p.getString("pass", "").isEmpty();
+                } catch (Exception e) { }
+                jar.getCookieStore().removeAll();
+                importCookies(LibrusWorker.loadCookie(getContext()));
+                r.put("ok", true);
+                r.put("renewed", renewed);
+                r.put("hasCreds", hasCreds);
+                r.put("cookie", LibrusWorker.loadCookie(getContext()));
+                call.resolve(r);
+              }).start();
+            }
+
+            // Drop everything and start over (a real "log out / log in again").
+            @PluginMethod
+            public void reset(PluginCall call) {
+              new Thread(() -> {
+                try {
+                  prefs().edit().clear().apply();
+                  SharedPreferences sp = LibrusWorker.sp(getContext());
+                  sp.edit().clear().apply();
+                } catch (Exception e) { }
+                jar.getCookieStore().removeAll();
+                getActivity().runOnUiThread(() -> {
+                  try {
+                    android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
+                    cm.removeAllCookies(v -> { cm.flush(); });
+                  } catch (Exception e) { }
+                });
+                LibrusLogin.log(getContext(), "reset: creds + cookies cleared");
+                JSObject r = new JSObject();
+                r.put("ok", true);
+                call.resolve(r);
+              }).start();
+            }
+
             @PluginMethod
             public void saveCreds(PluginCall call) {
               try {
@@ -311,18 +369,15 @@ jobs:
           import android.content.Context;
           import android.content.SharedPreferences;
           import android.text.TextUtils;
-          import androidx.annotation.NonNull;
           import androidx.security.crypto.EncryptedSharedPreferences;
           import androidx.security.crypto.MasterKey;
-          import androidx.work.Worker;
-          import androidx.work.WorkerParameters;
           import java.net.URI;
           import java.util.HashMap;
           import java.util.List;
           import java.util.Map;
 
-          // 15-min safety net (skipped while LibrusService is running) + shared encrypted storage helpers.
-          public class LibrusWorker extends Worker {
+          // Shared encrypted storage helpers for the plugin, the check and the service.
+          public class LibrusWorker extends androidx.work.Worker {
             private static SharedPreferences sp;
             static synchronized SharedPreferences sp(Context c) throws Exception {
               if (sp == null) {
@@ -348,14 +403,13 @@ jobs:
               } catch (Exception e) { }
             }
 
-            public LibrusWorker(@NonNull Context c, @NonNull WorkerParameters p) { super(c, p); }
+            public LibrusWorker(Context c, androidx.work.WorkerParameters p) { super(c, p); }
 
-            @NonNull
             @Override
             public Result doWork() {
               try {
                 if (LibrusService.running) return Result.success();
-                new LibrusCheck().run(getApplicationContext());
+                LibrusCheck.runOnce(getApplicationContext());
                 return Result.success();
               } catch (Exception e) {
                 return Result.retry();
@@ -367,6 +421,7 @@ jobs:
           package com.dot.diary;
           import android.content.Context;
           import android.content.SharedPreferences;
+          import android.os.Build;
           import android.text.TextUtils;
           import androidx.security.crypto.EncryptedSharedPreferences;
           import androidx.security.crypto.MasterKey;
@@ -387,7 +442,7 @@ jobs:
 
           // Native re-login with the saved credentials, so an expired Synergia session renews itself in the background.
           public class LibrusLogin {
-            private static final String UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0";
+            static final String UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0";
             private static final String S0 = "https://synergia.librus.pl";
             private static final String A0 = "https://api.librus.pl/OAuth/Authorization?client_id=46";
             private static long lastAny = 0;
@@ -406,9 +461,19 @@ jobs:
               } catch (Exception e) { }
             }
 
+            // a WebView can only be created while the app is in the foreground (Android 8+ crashes in the background)
+            private static boolean canMakeWebView(Context ctx) {
+              try {
+                android.app.ActivityManager.RunningAppProcessInfo p = new android.app.ActivityManager.RunningAppProcessInfo();
+                android.app.ActivityManager.getMyMemoryState(p);
+                return p.importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE;
+              } catch (Throwable t) { return false; }
+            }
+
             // Silent re-auth through a hidden WebView: its cookie store still holds the long-lived Librus portal session,
             // so loading the login URL signs in again without asking for a password.
             private static boolean webSilent(final Context ctx) {
+              if (!canMakeWebView(ctx)) { log(ctx, "webSilent skipped (background)"); return false; }
               final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
               final boolean[] ok = { false };
               final android.os.Handler hh = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -446,75 +511,58 @@ jobs:
               return ok[0];
             }
 
-                      // Re-login with the saved password inside a real WebView: the browser handles every cookie and redirect itself.
-                      // Loads the Synergia login URL, and when the OAuth login page shows up, posts the credentials from inside that page.
-                      private static boolean webCreds(final Context ctx, final String login, final String pass) {
-                        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-                        final boolean[] ok = { false };
-                        final boolean[] sent = { false };
-                        final android.os.Handler hh = new android.os.Handler(android.os.Looper.getMainLooper());
-                        final android.webkit.WebView[] wv = new android.webkit.WebView[1];
-                        final String js = "(function(){var L=" + JSONObject.quote(login) + ",P=" + JSONObject.quote(pass) + ";"
-                          + "fetch('/OAuth/Authorization?client_id=46',{method:'POST',credentials:'include',headers:{'Content-Type':'application/x-www-form-urlencoded','X-Requested-With':'XMLHttpRequest','Accept':'application/json'},"
-                          + "body:'action=login&login='+encodeURIComponent(L)+'&pass='+encodeURIComponent(P)})"
-                          + ".then(function(r){return r.json()}).then(function(j){if(j&&(j.status==='error'||(j.errors&&j.errors.length)))return;"
-                          + "location.href=(j&&j.goTo&&String(j.goTo).indexOf('http')===0)?j.goTo:'/OAuth/Authorization/2FA?client_id=46'}).catch(function(){});})();";
-                        hh.post(() -> {
-                          try {
-                            final android.webkit.WebView w = new android.webkit.WebView(ctx.getApplicationContext());
-                            wv[0] = w;
-                            w.getSettings().setJavaScriptEnabled(true);
-                            w.getSettings().setDomStorageEnabled(true);
-                            final android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
-                            cm.setAcceptCookie(true);
-                            cm.setAcceptThirdPartyCookies(w, true);
-                            w.setWebViewClient(new android.webkit.WebViewClient() {
-                              @Override public void onPageFinished(android.webkit.WebView view, String url) {
-                                if (ok[0] || url == null) return;
-                                if (url.startsWith("https://synergia.librus.pl/") && !url.contains("/loguj") && !url.contains("error=")) {
-                                  String c = cm.getCookie("https://synergia.librus.pl");
-                                  if (c != null && !c.isEmpty()) {
-                                    LibrusWorker.saveCookie(ctx, c);
-                                    cm.flush();
-                                    ok[0] = true;
-                                    latch.countDown();
-                                  }
-                                } else if (url.contains("error=")) {
-                                  log(ctx, "webCreds error url " + url.replaceAll("https://", "").replaceAll("state=[^&]*", "state=.."));
-                                  latch.countDown();
-                                } else if (url.startsWith("https://api.librus.pl/OAuth/Authorization") && !url.contains("/2FA") && !sent[0]) {
-                                  sent[0] = true;
-                                  view.evaluateJavascript(js, null);
-                                }
-                              }
-                            });
-                            w.loadUrl("https://synergia.librus.pl/loguj/portalRodzina?v=" + (System.currentTimeMillis() / 1000));
-                          } catch (Exception e) { latch.countDown(); }
-                        });
-                        try { latch.await(40, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException e) { }
-                        if (!ok[0]) log(ctx, "webCreds timeout/fail sent=" + sent[0]);
-                        hh.post(() -> {
-                          try { if (wv[0] != null) { wv[0].stopLoading(); wv[0].destroy(); } } catch (Exception e) { }
-                        });
-                        return ok[0];
+            // Re-login with the saved password inside a real WebView: the browser handles every cookie and redirect itself.
+            // Loads the Synergia login URL, and when the OAuth login page shows up, posts the credentials from inside that page.
+            private static boolean webCreds(final Context ctx, final String login, final String pass) {
+              if (!canMakeWebView(ctx)) { log(ctx, "webCreds skipped (background)"); return false; }
+              final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+              final boolean[] ok = { false };
+              final boolean[] sent = { false };
+              final android.os.Handler hh = new android.os.Handler(android.os.Looper.getMainLooper());
+              final android.webkit.WebView[] wv = new android.webkit.WebView[1];
+              final String js = "(function(){var L=" + JSONObject.quote(login) + ",P=" + JSONObject.quote(pass) + ";"
+                + "fetch('/OAuth/Authorization?client_id=46',{method:'POST',credentials:'include',headers:{'Content-Type':'application/x-www-form-urlencoded','X-Requested-With':'XMLHttpRequest','Accept':'application/json'},"
+                + "body:'action=login&login='+encodeURIComponent(L)+'&pass='+encodeURIComponent(P)})"
+                + ".then(function(r){return r.json()}).then(function(j){if(j&&(j.status==='error'||(j.errors&&j.errors.length)))return;"
+                + "location.href=(j&&j.goTo&&String(j.goTo).indexOf('http')===0)?j.goTo:'/OAuth/Authorization/2FA?client_id=46'}).catch(function(){});})();";
+              hh.post(() -> {
+                try {
+                  final android.webkit.WebView w = new android.webkit.WebView(ctx.getApplicationContext());
+                  wv[0] = w;
+                  w.getSettings().setJavaScriptEnabled(true);
+                  w.getSettings().setDomStorageEnabled(true);
+                  final android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
+                  cm.setAcceptCookie(true);
+                  cm.setAcceptThirdPartyCookies(w, true);
+                  w.setWebViewClient(new android.webkit.WebViewClient() {
+                    @Override public void onPageFinished(android.webkit.WebView view, String url) {
+                      if (ok[0] || url == null) return;
+                      if (url.startsWith("https://synergia.librus.pl/") && !url.contains("/loguj") && !url.contains("error=")) {
+                        String c = cm.getCookie("https://synergia.librus.pl");
+                        if (c != null && !c.isEmpty()) {
+                          LibrusWorker.saveCookie(ctx, c);
+                          cm.flush();
+                          ok[0] = true;
+                          latch.countDown();
+                        }
+                      } else if (url.contains("error=")) {
+                        log(ctx, "webCreds error url " + url.replaceAll("https://", "").replaceAll("state=[^&]*", "state=.."));
+                        latch.countDown();
+                      } else if (url.startsWith("https://api.librus.pl/OAuth/Authorization") && !url.contains("/2FA") && !sent[0]) {
+                        sent[0] = true;
+                        view.evaluateJavascript(js, null);
                       }
-
-            // password login if credentials are saved, otherwise (or if that fails) the silent WebView login.
-            // Throttled: 1 min after a success, 3 min after a failure, unless forced.
-            static synchronized boolean relogin(Context ctx, boolean force) {
-              long now = System.currentTimeMillis();
-              if (!force && now - lastAny < (lastAnyOk ? 60000L : 180000L)) return false;
-              lastAny = now;
-              lastAnyOk = false;
-              try {
-                SharedPreferences cp = creds(ctx);
-                String sl = cp.getString("login", ""), sp2 = cp.getString("pass", "");
-                if (!sl.isEmpty() && !sp2.isEmpty() && webCreds(ctx, sl, sp2)) { lastAnyOk = true; log(ctx, "relogin web+password OK"); return true; }
-              } catch (Exception e) { log(ctx, "creds err " + e); }
-              if (nativeLogin(ctx)) { lastAnyOk = true; log(ctx, "relogin password OK"); return true; }
-              if (webSilent(ctx)) { lastAnyOk = true; log(ctx, "relogin web OK"); return true; }
-              log(ctx, "relogin FAILED");
-              return false;
+                    }
+                  });
+                  w.loadUrl("https://synergia.librus.pl/loguj/portalRodzina?v=" + (System.currentTimeMillis() / 1000));
+                } catch (Exception e) { latch.countDown(); }
+              });
+              try { latch.await(40, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException e) { }
+              if (!ok[0]) log(ctx, "webCreds timeout/fail sent=" + sent[0]);
+              hh.post(() -> {
+                try { if (wv[0] != null) { wv[0].stopLoading(); wv[0].destroy(); } } catch (Exception e) { }
+              });
+              return ok[0];
             }
 
             private static SharedPreferences creds(Context c) throws Exception {
@@ -526,7 +574,7 @@ jobs:
             }
 
             // returns {status, final url, body}; follows redirects by hand and keeps cookies from every hop
-            private static String[] http(CookieManager jar, String url0, String method0, String body0, Map<String, String> hd) throws Exception {
+            static String[] http(CookieManager jar, String url0, String method0, String body0, Map<String, String> hd) throws Exception {
               String url = url0, method = method0, body = body0;
               for (int hop = 0; hop < 12; hop++) {
                 URL u = new URL(url);
@@ -577,6 +625,7 @@ jobs:
               return new String[] { "0", url, "" };
             }
 
+            // Pure HTTP login, the one that has to work in the background: no WebView, own cookie jar per attempt.
             private static boolean nativeLogin(Context ctx) {
               long now = System.currentTimeMillis();
               try {
@@ -609,7 +658,31 @@ jobs:
                   LibrusWorker.saveJar(ctx, jar);
                   return true;
                 }
-              } catch (Exception e) { }
+              } catch (Exception e) { log(ctx, "nativeLogin err " + e); }
+              return false;
+            }
+
+            // native first (works anywhere), WebView tricks only as a fallback
+            static synchronized boolean renew(Context ctx, boolean force) {
+              long now = System.currentTimeMillis();
+              if (!force && now - lastAny < (lastAnyOk ? 60000L : 120000L)) return false;
+              lastAny = now;
+              lastAnyOk = false;
+              try {
+                SharedPreferences cp = creds(ctx);
+                String sl = cp.getString("login", ""), sp2 = cp.getString("pass", "");
+                if (!sl.isEmpty() && !sp2.isEmpty() && webCreds(ctx, sl, sp2)) { lastAnyOk = true; log(ctx, "renew web+password OK"); return true; }
+              } catch (Exception e) { log(ctx, "creds err " + e); }
+              if (nativeLogin(ctx)) { lastAnyOk = true; log(ctx, "renew password OK"); return true; }
+              if (webSilent(ctx)) { lastAnyOk = true; log(ctx, "renew web OK"); return true; }
+              log(ctx, "renew FAILED");
+              return false;
+            }
+
+            static synchronized boolean renewNative(Context ctx) {
+              lastAny = System.currentTimeMillis();
+              lastAnyOk = false;
+              if (nativeLogin(ctx)) { lastAnyOk = true; log(ctx, "renew native OK"); return true; }
               return false;
             }
           }
@@ -685,6 +758,24 @@ jobs:
             private Map<String, String> sub, types, les, cat;
             private int lastCode;
             private int nid = 0;
+
+            // one check, used by the worker and the service
+            static void runOnce(Context ctx) {
+              try { new LibrusCheck().run(ctx); } catch (Exception e) { LibrusLogin.log(ctx, "check err " + e); }
+            }
+
+            // a fresh native login (or the last saved session) and the token refreshed
+            private boolean recover(Context ctx) throws Exception {
+              boolean ok = LibrusLogin.renewNative(ctx);
+              String saved = LibrusWorker.loadCookie(ctx);
+              if (saved != null && !saved.isEmpty()) loadCk(saved);
+              lastRef = 0;
+              get(REF);
+              lastRef = System.currentTimeMillis();
+              if (!ok && lastCode != 200) ok = LibrusLogin.renew(ctx, false);
+              if (ok && saved != null && !saved.isEmpty()) loadCk(LibrusWorker.loadCookie(ctx));
+              return ok;
+            }
 
             private String cookieString() {
               StringBuilder sb = new StringBuilder();
@@ -815,7 +906,7 @@ jobs:
                           lastRef = now;
                           if (lastCode != 200) {
                             LibrusLogin.log(ctx, "refreshToken " + lastCode);
-                            if (LibrusLogin.relogin(ctx, false)) { loadCk(LibrusWorker.loadCookie(ctx)); get(REF); }
+                            if (recover(ctx)) { loadCk(LibrusWorker.loadCookie(ctx)); get(REF); }
                           }
                         }
                         // Synergia's web session (DZIENNIKSID) has a short idle timeout and /refreshToken alone does not keep it alive,
@@ -825,7 +916,7 @@ jobs:
                           get("https://synergia.librus.pl/przegladaj_oceny/uczen");
                           if (lastCode != 200) {
                             LibrusLogin.log(ctx, "keepalive " + lastCode);
-                            if (LibrusLogin.relogin(ctx, false)) { loadCk(LibrusWorker.loadCookie(ctx)); get(REF); }
+                            if (recover(ctx)) { loadCk(LibrusWorker.loadCookie(ctx)); get(REF); }
                           }
                         }
               String gb = get(API + "Grades");
@@ -835,18 +926,14 @@ jobs:
                 lastRef = now;
                 gb = get(API + "Grades");
                 cg = lastCode;
-                if ((cg == 401 || cg == 403) && LibrusLogin.relogin(ctx, false)) {
+                if ((cg == 401 || cg == 403) && recover(ctx)) {
                   loadCk(LibrusWorker.loadCookie(ctx));
                   lastRef = now;
                   gb = get(API + "Grades");
                   cg = lastCode;
                 }
                 if (cg == 401 || cg == 403) {
-                  if (now - p.getLong("exp", 0) > 12L * 3600 * 1000) {
-                    LibrusLogin.log(ctx, "session lost, notified");
-                    push(ctx, "Dot Diary", tr(lang, "e"));
-                    p.edit().putLong("exp", now).apply();
-                  }
+                  LibrusLogin.log(ctx, "session lost (no saved password?)");
                   return 1;
                 }
               }
@@ -979,12 +1066,12 @@ jobs:
                 wl.acquire();
                 final Context ctx = getApplicationContext();
                 th = new Thread(() -> {
-                  LibrusCheck ch = new LibrusCheck();
                   while (running) {
                     int sec = 15;
                     try { sec = LibrusWorker.sp(ctx).getInt("sec", 15); } catch (Exception e) { }
                     if (sec <= 0) break;
-                    try { ch.run(ctx); } catch (Exception e) { }
+                    // a fresh check each time: maps and cookies are per run, and this interval is what keeps the session alive
+                    LibrusCheck.runOnce(ctx);
                     try { Thread.sleep(Math.max(10, Math.min(3600, sec)) * 1000L); } catch (InterruptedException e) { break; }
                   }
                 });
