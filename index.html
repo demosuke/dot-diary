@@ -170,6 +170,10 @@ const LN=()=>{const C=window.Capacitor;try{return C&&((C.Plugins&&C.Plugins.Loca
 async function askNotif(){const p=LN();if(!p)return;try{const s=await p.checkPermissions();if(s.display!=='granted')await p.requestPermissions()}catch(e){}}
 st.bgs=G('bgs',15);const bgGo=()=>{try{LB.p()&&LB.p().bgStart({lang:st.lang,sec:st.bgs}).catch(function(){})}catch(e){}};
 async function notify(a,b){const p=LN();try{if(p){await p.requestPermissions();await p.schedule({notifications:[{id:Date.now()%2147483647,title:a,body:b}]})}else if(window.Notification){if(Notification.permission==='default')await Notification.requestPermission();if(Notification.permission==='granted')new Notification(a,{body:b})}}catch(e){}}
+/* Librus answers a refused login with a JSON error message in Polish - show the server's own words, not just "failed". */
+function libErr(e){const i=String(e&&e.info||''),m=i.match(/\{[\s\S]*\}/);
+if(m){try{const j=JSON.parse(m[0]);const er=(j.errors||[]).map(x=>x.message).filter(Boolean);if(er.length)return er.join(' · ')}catch(x){}}
+return ''}
 function gFx(id,v,l){snd(v>=4?'g5':v<=2?'g2':'tick');kf(sn(id)+' ▸ '+(l||v));notify(sn(id),t('gr')+': '+(l||v))}
 function newGrade(id,v){GR[id].push(v);gFx(id,v);render(1)}
 /* ---- Librus (port of Mati365/librus-api: OAuth login + przegladaj_oceny scraping). Network goes through the native "Librus" plugin (APK only) ---- */
@@ -270,7 +274,7 @@ document.addEventListener('click',e=>{const b=e.target.closest('[data-a="web"]')
 async function doLogin(b){const l=$('#lg').value.trim(),p=$('#pw').value,er=$('#lerr');er.textContent='';if(!l){$('#lg').focus();return}if(!p){$('#pw').focus();return}if(b.dataset.busy)return;b.dataset.busy=1;const tx=b.textContent;b.textContent='…';
 try{await LB.login(l,p);const g=await LB.grades();try{await LB.p().saveCreds({login:l,pass:p})}catch(e){}st.login=l;S('login',l);lgv=l;pwv='';LB.apply(g);try{await LB.extra()}catch(e){console.warn('extra',e)};askNotif();bgGo();ob_++;snd('nav');ob()}
 catch(e){let done=false;if(e.code!=='bad'&&e.code!=='cap'){try{await LB.p().saveCreds({login:l,pass:p});const sr=await LB.p().silent();if(sr&&sr.ok){const g=await LB.grades();st.login=l;S('login',l);lgv=l;pwv='';LB.apply(g);try{await LB.extra()}catch(x){};askNotif();bgGo();ob_++;snd('nav');ob();done=true}}catch(x2){console.warn('webfallback',x2)}if(!done){try{await LB.p().clearCreds()}catch(x3){}}}
-if(!done){er.textContent=t({bad:'lgBad',auth:'lgBad',net:'lgNet',cap:'lgCap','2fa':'lg2f'}[e.code]||'lgFail')+(e.info?' ['+e.info+']':'');console.warn('login',e);snd('g2')}}
+if(!done){const srv=libErr(e);er.textContent=(srv||t({bad:'lgBad',auth:'lgBad',net:'lgNet',cap:'lgCap','2fa':'lg2f'}[e.code]||'lgFail'))+(e.code==='bad'&&e.info?' ['+e.info+']':'');console.warn('login',e);snd('g2')}}
 finally{delete b.dataset.busy;b.textContent=tx}}
 let syT;function syncLoop(){clearInterval(syT);if(st.sy>0)syT=setInterval(sync,st.sy*1000)}
 function kf(m){if(!st.kf)return;const e=document.createElement('div');e.textContent=m;$('#kf').appendChild(e);setTimeout(()=>e.remove(),2600)}
