@@ -187,7 +187,8 @@ const starts=[A0+'&response_type=code&scope=mydata',S0+'/loguj/portalRodzina?v='
 for(let i=0;i<starts.length;i++){if(i>0){try{await this.p().clearCreds()}catch(e){}}
 const g=await this.rq({url:starts[i],method:'GET'});D.push('G'+i+' '+sm(g));
 const A1=String(g.url||'').indexOf('OAuth/Authorization')>=0?g.url:A0+'&response_type=code&scope=mydata';
-const r=await this.rq({url:A1,method:'POST',headers:{Referer:A1,Origin:'https://api.librus.pl','X-Requested-With':'XMLHttpRequest',Accept:'application/json, text/plain, */*'},body});
+const ref=String(g.url||''),O1=ref.indexOf('https://api.librus.pl')===0?'https://api.librus.pl':'https://synergia.librus.pl';
+const r=await this.rq({url:O1+'/OAuth/Authorization?client_id=46',method:'POST',headers:{Referer:ref,Origin:O1,'X-Requested-With':'XMLHttpRequest',Accept:'application/json, text/plain, */*','Content-Type':'application/x-www-form-urlencoded'},body});
 let j;try{j=JSON.parse(r.body)}catch(e){D.push('P'+i+' '+sm(r));continue}
 if(j.status==='error'||(j.errors&&j.errors.length))throw this.E(/captcha/i.test(JSON.stringify(j.errors||''))?'cap':'bad');
 const gt=j.goTo&&String(j.goTo).indexOf('http')===0?j.goTo:'https://api.librus.pl/OAuth/Authorization/2FA?client_id=46';
